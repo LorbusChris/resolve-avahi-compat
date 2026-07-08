@@ -248,6 +248,47 @@ static void ga_record_browser_class_init(GaRecordBrowserClass *klass) {
     g_object_class_install_property(object_class, PROP_FLAGS, param_spec);
 }
 
+/*
+ * systemd-resolved's ResolveRecord returns each record as base64-encoded full
+ * DNS wire format in the "raw" field (owner name + TYPE + CLASS + TTL +
+ * RDLENGTH + RDATA). Avahi's record browser callback, by contrast, receives
+ * only the RDATA. Extract the RDATA slice from an uncompressed wire record.
+ *
+ * Returns a pointer into @wire (not a copy) and stores the RDATA length in
+ * @out_len, or NULL if the record is malformed/truncated.
+ */
+static const guint8 *wire_record_rdata(const guint8 *wire, gsize wire_len, gsize *out_len) {
+    gsize pos = 0;
+
+    /* Skip the owner name: length-prefixed labels terminated by a 0 length.
+     * dns_resource_record_to_wire_format() emits uncompressed names, so there
+     * are no 0xC0 compression pointers to follow. */
+    while (pos < wire_len) {
+        guint8 label_len = wire[pos];
+        if (label_len == 0) {          /* root label -> end of name */
+            pos += 1;
+            break;
+        }
+        if (label_len >= 0xC0)         /* unexpected compression pointer */
+            return NULL;
+        pos += (gsize)1 + label_len;
+    }
+
+    /* Need TYPE(2) + CLASS(2) + TTL(4) + RDLENGTH(2) = 10 bytes after the name */
+    if (pos + 10 > wire_len)
+        return NULL;
+
+    pos += 2 + 2 + 4;                  /* skip TYPE, CLASS, TTL */
+    guint16 rdlength = ((guint16)wire[pos] << 8) | wire[pos + 1];
+    pos += 2;
+
+    if (pos + rdlength > wire_len)
+        return NULL;
+
+    *out_len = rdlength;
+    return wire + pos;
+}
+
 static void disconnect_from_resolved(GaRecordBrowser *browser) {
     GaRecordBrowserPrivate *priv = GA_RECORD_BROWSER_GET_PRIVATE(browser);
 
@@ -347,7 +388,9 @@ gboolean ga_record_browser_attach(GaRecordBrowser *browser,
     sd_json_variant *reply = NULL;
     const char *error_id = NULL;
 
-    int ifindex = priv->interface;
+    /* systemd-resolved uses ifindex 0 (not -1) to mean "all interfaces".
+     * Avahi's GA_IF_UNSPEC is -1, so normalize any negative value to 0. */
+    int ifindex = priv->interface < 0 ? 0 : priv->interface;
 
     r = sd_json_buildo(&params,
                        SD_JSON_BUILD_PAIR_INTEGER("ifindex", ifindex),
@@ -372,18 +415,33 @@ gboolean ga_record_browser_attach(GaRecordBrowser *browser,
                         &error_id);
     sd_json_variant_unref(params);
 
-    if (r < 0 || error_id) {
+    if (r < 0) {
         if (error) {
-            *error = g_error_new(GA_ERROR, GA_ERROR_NOT_FOUND,
-                                 "ResolveRecord failed: %s",
-                                 error_id ? error_id : g_strerror(-r));
+            *error = g_error_new(GA_ERROR, GA_ERROR_FAILURE,
+                                 "ResolveRecord call failed: %s", g_strerror(-r));
         }
         disconnect_from_resolved(browser);
         return FALSE;
     }
 
+    if (error_id) {
+        /* "No such record" and NXDOMAIN (returned as DNSError) are not failures
+         * for a browse: the query completed and simply matched no records. Avahi
+         * signals this as an empty result (cache-exhausted / all-for-now), not a
+         * failure. Any other error is a real failure. */
+        if (g_strcmp0(error_id, "io.systemd.Resolve.NoSuchResourceRecord") != 0 &&
+            g_strcmp0(error_id, "io.systemd.Resolve.DNSError") != 0) {
+            if (error) {
+                *error = g_error_new(GA_ERROR, GA_ERROR_FAILURE,
+                                     "ResolveRecord failed: %s", error_id);
+            }
+            disconnect_from_resolved(browser);
+            return FALSE;
+        }
+    }
+
     /* Parse and emit record results */
-    sd_json_variant *rrs = sd_json_variant_by_key(reply, "rrs");
+    sd_json_variant *rrs = error_id ? NULL : sd_json_variant_by_key(reply, "rrs");
     if (rrs && sd_json_variant_is_array(rrs)) {
         size_t n = sd_json_variant_elements(rrs);
         for (size_t i = 0; i < n; i++) {
@@ -391,33 +449,36 @@ gboolean ga_record_browser_attach(GaRecordBrowser *browser,
             if (!rr || !sd_json_variant_is_object(rr))
                 continue;
 
-            sd_json_variant *rdata_v = sd_json_variant_by_key(rr, "rdata");
-            if (!rdata_v || !sd_json_variant_is_array(rdata_v))
+            /* systemd returns the full record wire format base64-encoded in
+             * "raw"; decode it and hand only the RDATA to the callback, as
+             * Avahi does. */
+            sd_json_variant *raw_v = sd_json_variant_by_key(rr, "raw");
+            if (!raw_v || !sd_json_variant_is_string(raw_v))
                 continue;
 
-            /* Convert rdata array to bytes */
-            size_t rdata_len = sd_json_variant_elements(rdata_v);
-            guint8 *rdata = g_malloc(rdata_len);
-            for (size_t j = 0; j < rdata_len; j++) {
-                sd_json_variant *b = sd_json_variant_by_index(rdata_v, j);
-                if (b && sd_json_variant_is_unsigned(b)) {
-                    rdata[j] = (guint8)sd_json_variant_unsigned(b);
-                }
+            gsize wire_len = 0;
+            guchar *wire = g_base64_decode(sd_json_variant_string(raw_v), &wire_len);
+            if (!wire)
+                continue;
+
+            gsize rdata_len = 0;
+            const guint8 *rdata = wire_record_rdata(wire, wire_len, &rdata_len);
+            if (rdata) {
+                g_signal_emit(browser, signals[NEW_RECORD], 0,
+                              ifindex,
+                              priv->protocol,
+                              priv->name,
+                              (guint)priv->clazz,
+                              (guint)priv->type,
+                              (gpointer)rdata,
+                              (guint)rdata_len);
             }
 
-            g_signal_emit(browser, signals[NEW_RECORD], 0,
-                          ifindex,
-                          priv->protocol,
-                          priv->name,
-                          (guint)priv->clazz,
-                          (guint)priv->type,
-                          rdata,
-                          (guint)rdata_len);
-
-            g_free(rdata);
+            g_free(wire);
         }
     }
 
+    g_signal_emit(browser, signals[CACHE_EXHAUSTED], 0);
     g_signal_emit(browser, signals[ALL_FOR_NOW], 0);
 
     disconnect_from_resolved(browser);

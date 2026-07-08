@@ -3,3 +3,11 @@ option('examples',
   value : true,
   description : 'Build example programs'
 )
+
+option('install_polkit_rules',
+  type : 'boolean',
+  value : false,
+  description : 'Install a polkit rule granting DNS-SD service (un)registration ' +
+                'to active local sessions (needed for unprivileged publishing). ' +
+                'Review the rule before enabling; it relaxes a security default.'
+)

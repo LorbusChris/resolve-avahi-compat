@@ -4,7 +4,9 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <systemd/sd-varlink.h>
 
 #include "ga-service-browser.h"
@@ -314,6 +316,7 @@ static int browse_notify_cb(G_GNUC_UNUSED sd_varlink *link,
         sd_json_variant *type_v = sd_json_variant_by_key(entry, "type");
         sd_json_variant *domain_v = sd_json_variant_by_key(entry, "domain");
         sd_json_variant *ifindex_v = sd_json_variant_by_key(entry, "ifindex");
+        sd_json_variant *family_v = sd_json_variant_by_key(entry, "family");
 
         const char *update_flag = (update_flag_v && sd_json_variant_is_string(update_flag_v))
                                   ? sd_json_variant_string(update_flag_v) : NULL;
@@ -325,6 +328,20 @@ static int browse_notify_cb(G_GNUC_UNUSED sd_varlink *link,
                              ? sd_json_variant_string(domain_v) : NULL;
         int64_t ifindex = (ifindex_v && sd_json_variant_is_integer(ifindex_v))
                           ? sd_json_variant_integer(ifindex_v) : 0;
+        int64_t family = (family_v && sd_json_variant_is_integer(family_v))
+                         ? sd_json_variant_integer(family_v) : AF_UNSPEC;
+
+        /* Report the address family the service was actually seen on, mapped to
+         * Avahi's protocol constants. When browsing with GA_PROTO_UNSPEC this is
+         * the information Avahi supplies and that consumers forward to a
+         * resolver; fall back to the configured protocol if absent. */
+        GaProtocol protocol;
+        if (family == AF_INET)
+            protocol = GA_PROTO_INET;
+        else if (family == AF_INET6)
+            protocol = GA_PROTO_INET6;
+        else
+            protocol = priv->protocol;
 
         /* Filter by type if specified */
         if (priv->type && type && g_strcmp0(priv->type, type) != 0)
@@ -336,7 +353,7 @@ static int browse_notify_cb(G_GNUC_UNUSED sd_varlink *link,
             priv->initial_snapshot_done = TRUE;
             g_signal_emit(browser, signals[NEW_SERVICE], 0,
                           (gint)ifindex,
-                          priv->protocol,
+                          protocol,
                           name,
                           type,
                           domain,
@@ -344,7 +361,7 @@ static int browse_notify_cb(G_GNUC_UNUSED sd_varlink *link,
         } else if (g_strcmp0(update_flag, "removed") == 0) {
             g_signal_emit(browser, signals[REMOVED_SERVICE], 0,
                           (gint)ifindex,
-                          priv->protocol,
+                          protocol,
                           name,
                           type,
                           domain,
@@ -439,6 +456,11 @@ gboolean ga_service_browser_attach(GaServiceBrowser *browser,
         return FALSE;
     }
 
+    /* A service browser is long-lived, but sd_varlink applies a 45s idle
+     * timeout by default that would fire (and disconnect the browser with a
+     * spurious failure) whenever no service changes for 45s. Disable it. */
+    (void) sd_varlink_set_relative_timeout(priv->link, UINT64_MAX);
+
     /* Set up GLib main loop integration */
     GIOChannel *channel = g_io_channel_unix_new(priv->varlink_fd);
     priv->varlink_source = g_io_create_watch(channel, G_IO_IN | G_IO_HUP | G_IO_ERR);
@@ -453,12 +475,12 @@ gboolean ga_service_browser_attach(GaServiceBrowser *browser,
     sd_varlink_set_userdata(priv->link, browser);
     sd_varlink_bind_reply(priv->link, browse_notify_cb);
 
-    /* Start browsing.
-     * GA_IF_UNSPEC (-1) means "all interfaces" - we pass it directly to systemd-resolved
-     * which (with the ifindex<=0 patch) normalizes -1 to 0 and browses all mDNS interfaces.
-     * This provides full Avahi AVAHI_IF_UNSPEC semantics. */
+    /* Start browsing. Avahi's GA_IF_UNSPEC (-1) means "all interfaces";
+     * systemd-resolved's BrowseServices requires ifindex 0 for that and rejects
+     * negative values with InvalidParameter, so normalize any negative interface
+     * to 0 (browse all mDNS interfaces, as of systemd v260 / #40133). */
     const char *domain = priv->domain ? priv->domain : "local";
-    int ifindex = priv->interface;
+    int ifindex = priv->interface < 0 ? 0 : priv->interface;
 
     r = sd_varlink_observebo(priv->link,
                              "io.systemd.Resolve.BrowseServices",

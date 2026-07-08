@@ -15,7 +15,7 @@ project('resolve-avahi-compat', 'c',
 glib_dep = dependency('glib-2.0', version : '>=2.56')
 gobject_dep = dependency('gobject-2.0', version : '>=2.56')
 gio_dep = dependency('gio-2.0', version : '>=2.56')
-libsystemd_dep = dependency('libsystemd', version : '>=259')
+libsystemd_dep = dependency('libsystemd', version : '>=260')
 
 # Source files
 sources = [
@@ -93,10 +93,19 @@ install_headers(avahi_glib_headers, subdir : 'resolve-avahi-compat/avahi-glib')
 install_headers(avahi_client_headers, subdir : 'resolve-avahi-compat/avahi-client')
 
 # Generate pkg-config file
+#
+# Headers are installed under <includedir>/resolve-avahi-compat/ (and the Avahi
+# wrapper headers under <includedir>/resolve-avahi-compat/avahi-*/). List both
+# '.' and 'resolve-avahi-compat' in `subdirs` so the Cflags contain
+#   -I<includedir> -I<includedir>/resolve-avahi-compat
+# and BOTH include styles resolve:
+#   #include <resolve-avahi-compat/ga-client.h>   (via -I<includedir>)
+#   #include <avahi-gobject/ga-client.h>          (via -I<includedir>/resolve-avahi-compat)
 pkg = import('pkgconfig')
 pkg.generate(lib,
   name : 'resolve-avahi-compat',
   description : 'GObject-based Avahi-compatible API using systemd-resolved',
+  subdirs : ['.', 'resolve-avahi-compat'],
   requires : ['glib-2.0', 'gobject-2.0', 'gio-2.0', 'libsystemd'],
 )
 
@@ -107,6 +116,14 @@ resolve_avahi_compat_dep = declare_dependency(
   include_directories : include_directories('..'),
   dependencies : [glib_dep, gobject_dep, gio_dep, libsystemd_dep],
 )
+
+# Optional polkit rule for unprivileged DNS-SD service publishing.
+# Disabled by default because it relaxes a security default (see the file).
+if get_option('install_polkit_rules')
+  install_data('polkit/10-resolve-avahi-compat.rules',
+    install_dir : get_option('datadir') / 'polkit-1' / 'rules.d',
+  )
+endif
 
 # Examples (optional)
 if get_option('examples')

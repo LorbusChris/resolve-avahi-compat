@@ -4,15 +4,17 @@
  * example-publish.c - Example of service publishing
  *
  * This example publishes an HTTP service using the resolve-avahi-compat
- * library, which writes .dnssd files to /run/systemd/dnssd/.
+ * library, which registers it live via systemd-resolved's D-Bus API
+ * (org.freedesktop.resolve1.Manager.RegisterService).
  *
  * Requirements:
- * - Write access to /run/systemd/dnssd/ (may need root or appropriate permissions)
  * - systemd-resolved configured with MulticastDNS=yes
+ * - Authorization for the polkit action org.freedesktop.resolve1.register-service
+ *   (run as root, or install polkit/10-resolve-avahi-compat.rules)
  *
  * Build:
- *   gcc -o example-publish example-publish.c ga-*.c \
- *       $(pkg-config --cflags --libs glib-2.0 gobject-2.0 gio-2.0 libsystemd)
+ *   gcc -o example-publish example-publish.c \
+ *       $(pkg-config --cflags --libs resolve-avahi-compat)
  *
  * Usage:
  *   ./example-publish [service-name] [port]
@@ -120,8 +122,8 @@ int main(int argc, char *argv[]) {
     ga_entry_group_service_set(service, "info", "Example service", NULL);
     g_print("TXT records added\n");
 
-    /* Commit (writes .dnssd file) */
-    g_print("\nCommitting (writing .dnssd file)...\n");
+    /* Commit (registers the service with systemd-resolved) */
+    g_print("\nCommitting (registering service with systemd-resolved)...\n");
     if (!ga_entry_group_commit(group, &error)) {
         g_printerr("Failed to commit: %s\n", error->message);
         g_error_free(error);
@@ -131,7 +133,8 @@ int main(int argc, char *argv[]) {
     }
 
     g_print("\nService published! Press Ctrl+C to stop.\n");
-    g_print("You can verify with: ls -la /run/systemd/dnssd/\n\n");
+    g_print("Verify by browsing from another host, e.g.: avahi-browse -a  "
+            "(or run ./example-browse _http._tcp)\n\n");
 
     loop = g_main_loop_new(NULL, FALSE);
     g_main_loop_run(loop);

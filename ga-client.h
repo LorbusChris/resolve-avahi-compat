@@ -44,11 +44,18 @@ typedef GaProtocol AvahiProtocol;
 
 /* Avahi memory allocation compatibility - declared in ga-entry-group.h */
 
+/*
+ * These MUST match real Avahi's AvahiClientState numeric values. In Avahi the
+ * three "server" states equal the AvahiServerState values (REGISTERING=1,
+ * RUNNING=2, COLLISION=3), with FAILURE=100 and CONNECTING=101. Keeping the
+ * same values preserves compatibility for callers that (directly or via the
+ * exported avahi_client_get_state symbol) compare against AVAHI_CLIENT_S_*.
+ */
 typedef enum {
     GA_CLIENT_STATE_NOT_STARTED = -1,
-    GA_CLIENT_STATE_S_REGISTERING = 0,
-    GA_CLIENT_STATE_S_RUNNING = 1,
-    GA_CLIENT_STATE_S_COLLISION = 2,
+    GA_CLIENT_STATE_S_REGISTERING = 1,
+    GA_CLIENT_STATE_S_RUNNING = 2,
+    GA_CLIENT_STATE_S_COLLISION = 3,
     GA_CLIENT_STATE_FAILURE = 100,
     GA_CLIENT_STATE_CONNECTING = 101
 } GaClientState;

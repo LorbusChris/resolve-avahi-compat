@@ -3,24 +3,32 @@
 /*
  * ga-entry-group.c - Source for GaEntryGroup (systemd-resolved compatibility)
  *
- * Service publishing is implemented via .dnssd files in /run/systemd/dnssd/
- * as documented in systemd.dnssd(5). After creating/modifying files,
- * systemd-resolved is signaled to reload its configuration.
+ * Service publishing is implemented via the systemd-resolved D-Bus API:
+ * org.freedesktop.resolve1.Manager.RegisterService / UnregisterService.
+ * Registrations are live and are tracked by resolved to the D-Bus connection
+ * that created them, so the GaEntryGroup keeps the system bus connection open
+ * for the lifetime of the published services and explicitly unregisters them
+ * on reset/dispose.
+ *
+ * Note: RegisterService is polkit-gated (action
+ * "org.freedesktop.resolve1.register-service", default auth_admin), so an
+ * unprivileged process needs either to run as root/the resolve owner or a
+ * polkit rule granting the action. It also requires MulticastDNS to be enabled.
  */
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <errno.h>
-#include <sys/stat.h>
 #include <unistd.h>
 #include <gio/gio.h>
 
 #include "ga-entry-group.h"
 #include "ga-error.h"
 
-#define DNSSD_RUNTIME_DIR "/run/systemd/dnssd"
+#define RESOLVE1_BUS_NAME     "org.freedesktop.resolve1"
+#define RESOLVE1_MANAGER_PATH "/org/freedesktop/resolve1"
+#define RESOLVE1_MANAGER_IFACE "org.freedesktop.resolve1.Manager"
 
 /* signal enum */
 enum {
@@ -38,8 +46,8 @@ enum {
 struct _GaEntryGroupPrivate {
     GaEntryGroupState state;
     GaClient *client;
+    GDBusConnection *bus;   /* system bus; kept alive for the lifetime of registrations */
     GHashTable *services;
-    GPtrArray *created_files;  /* Track .dnssd files we created */
     gboolean dispose_has_run;
 };
 
@@ -47,8 +55,9 @@ typedef struct {
     GaEntryGroupService public;
     GaEntryGroup *group;
     gboolean frozen;
-    GHashTable *txt_entries;
-    gchar *dnssd_filename;  /* Filename in DNSSD_RUNTIME_DIR */
+    GHashTable *txt_entries;   /* gchar* key -> GBytes* value (NULL means a bare key) */
+    gchar *dnssd_id;           /* unique id passed to RegisterService */
+    gchar *registered_path;    /* object path returned by RegisterService, or NULL */
 } GaEntryGroupServicePrivate;
 
 #define GA_ENTRY_GROUP_GET_PRIVATE(o) \
@@ -57,9 +66,11 @@ typedef struct {
 G_DEFINE_TYPE_WITH_PRIVATE(GaEntryGroup, ga_entry_group, G_TYPE_OBJECT)
 
 /* Forward declarations for helper functions */
-static gchar *generate_dnssd_content(GaEntryGroupServicePrivate *service);
-static void signal_resolved_reload(void);
-static void cleanup_dnssd_files(GaEntryGroupPrivate *priv);
+static gboolean register_one_service(GaEntryGroupPrivate *priv,
+                                     GaEntryGroupServicePrivate *service,
+                                     GError **error);
+static void unregister_one_service(GaEntryGroupPrivate *priv,
+                                   GaEntryGroupServicePrivate *service);
 
 GType ga_entry_group_state_get_type(void) {
     static GType type = 0;
@@ -77,9 +88,15 @@ GType ga_entry_group_state_get_type(void) {
     return type;
 }
 
+/* GBytes hash-value destructor that tolerates NULL (bare keys) */
+static void txt_value_free(gpointer p) {
+    if (p)
+        g_bytes_unref((GBytes *)p);
+}
+
 static void free_service(gpointer data) {
     GaEntryGroupService *s = (GaEntryGroupService *)data;
-    GaEntryGroupServicePrivate *p = (GaEntryGroupServicePrivate *)s;
+    GaEntryGroupServicePrivate *p = (GaEntryGroupServicePrivate *)data;
 
     g_free(s->name);
     g_free(s->type);
@@ -87,7 +104,8 @@ static void free_service(gpointer data) {
     g_free(s->host);
     if (p->txt_entries)
         g_hash_table_destroy(p->txt_entries);
-    g_free(p->dnssd_filename);
+    g_free(p->dnssd_id);
+    g_free(p->registered_path);
     g_free(s);
 }
 
@@ -96,9 +114,9 @@ static void ga_entry_group_init(GaEntryGroup *obj) {
 
     priv->state = GA_ENTRY_GROUP_STATE_UNCOMMITED;
     priv->client = NULL;
+    priv->bus = NULL;
     priv->services = g_hash_table_new_full(g_direct_hash, g_direct_equal,
                                            NULL, free_service);
-    priv->created_files = g_ptr_array_new_with_free_func(g_free);
 }
 
 static void ga_entry_group_dispose(GObject *object);
@@ -170,37 +188,6 @@ static void ga_entry_group_class_init(GaEntryGroupClass *klass) {
                      G_TYPE_NONE, 1, GA_TYPE_ENTRY_GROUP_STATE);
 }
 
-/* Delete all .dnssd files we created and signal reload */
-static void cleanup_dnssd_files(GaEntryGroupPrivate *priv) {
-    if (!priv->created_files || priv->created_files->len == 0)
-        return;
-
-    for (guint i = 0; i < priv->created_files->len; i++) {
-        const gchar *filepath = g_ptr_array_index(priv->created_files, i);
-        if (unlink(filepath) != 0 && errno != ENOENT) {
-            g_warning("Failed to remove .dnssd file %s: %s", filepath, g_strerror(errno));
-        }
-    }
-    g_ptr_array_set_size(priv->created_files, 0);
-
-    /* Signal systemd-resolved to reload via D-Bus */
-    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
-    if (bus) {
-        g_dbus_connection_call_sync(bus,
-                                     "org.freedesktop.resolve1",
-                                     "/org/freedesktop/resolve1",
-                                     "org.freedesktop.resolve1.Manager",
-                                     "ReloadDNSSD",
-                                     NULL,
-                                     NULL,
-                                     G_DBUS_CALL_FLAGS_NONE,
-                                     -1,
-                                     NULL,
-                                     NULL);
-        g_object_unref(bus);
-    }
-}
-
 void ga_entry_group_dispose(GObject *object) {
     GaEntryGroup *self = GA_ENTRY_GROUP(object);
     GaEntryGroupPrivate *priv = GA_ENTRY_GROUP_GET_PRIVATE(self);
@@ -210,8 +197,16 @@ void ga_entry_group_dispose(GObject *object) {
 
     priv->dispose_has_run = TRUE;
 
-    /* Clean up any published services */
-    cleanup_dnssd_files(priv);
+    /* Unregister any published services before dropping the bus connection. */
+    if (priv->services) {
+        GHashTableIter iter;
+        gpointer key, value;
+        g_hash_table_iter_init(&iter, priv->services);
+        while (g_hash_table_iter_next(&iter, &key, &value))
+            unregister_one_service(priv, (GaEntryGroupServicePrivate *)value);
+    }
+
+    g_clear_object(&priv->bus);
 
     if (priv->client) {
         g_object_unref(priv->client);
@@ -231,11 +226,6 @@ void ga_entry_group_finalize(GObject *object) {
         priv->services = NULL;
     }
 
-    if (priv->created_files) {
-        g_ptr_array_free(priv->created_files, TRUE);
-        priv->created_files = NULL;
-    }
-
     G_OBJECT_CLASS(ga_entry_group_parent_class)->finalize(object);
 }
 
@@ -243,9 +233,28 @@ GaEntryGroup *ga_entry_group_new(void) {
     return g_object_new(GA_TYPE_ENTRY_GROUP, NULL);
 }
 
+/* Acquire (once) the shared system bus connection used for publishing. */
+static gboolean ensure_bus(GaEntryGroupPrivate *priv, GError **error) {
+    if (priv->bus)
+        return TRUE;
+
+    GError *bus_err = NULL;
+    priv->bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &bus_err);
+    if (!priv->bus) {
+        if (error) {
+            *error = g_error_new(GA_ERROR, GA_ERROR_NO_DAEMON,
+                                 "Failed to connect to the system bus: %s",
+                                 bus_err ? bus_err->message : "unknown error");
+        }
+        g_clear_error(&bus_err);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 gboolean ga_entry_group_attach(GaEntryGroup *group,
                                GaClient *client,
-                               G_GNUC_UNUSED GError **error) {
+                               GError **error) {
     GaEntryGroupPrivate *priv = GA_ENTRY_GROUP_GET_PRIVATE(group);
 
     g_return_val_if_fail(IS_GA_ENTRY_GROUP(group), FALSE);
@@ -254,13 +263,10 @@ gboolean ga_entry_group_attach(GaEntryGroup *group,
     g_object_ref(client);
     priv->client = client;
 
-    /* Note: systemd-resolved doesn't support publishing via varlink yet.
-     * This would require D-Bus integration or an alternative approach. */
-    g_warning("ga_entry_group_attach: Service publishing is not supported "
-              "by systemd-resolved's varlink API. Consider using D-Bus or "
-              "an alternative mDNS responder for publishing.");
-
-    return TRUE;
+    /* Acquire the system bus now. Services are registered on commit and remain
+     * registered for as long as this connection (and thus the entry group) is
+     * alive: systemd-resolved tracks each registration to its D-Bus sender. */
+    return ensure_bus(priv, error);
 }
 
 GaEntryGroupService *ga_entry_group_add_service_strlist(GaEntryGroup *group,
@@ -289,7 +295,6 @@ GaEntryGroupService *ga_entry_group_add_service_full_strlist(GaEntryGroup *group
     GaEntryGroupPrivate *priv = GA_ENTRY_GROUP_GET_PRIVATE(group);
     GaEntryGroupServicePrivate *service;
 
-    /* Create the service structure (stored locally, not actually published) */
     service = g_new0(GaEntryGroupServicePrivate, 1);
     service->public.interface = interface;
     service->public.protocol = protocol;
@@ -302,19 +307,18 @@ GaEntryGroupService *ga_entry_group_add_service_full_strlist(GaEntryGroup *group
     service->group = group;
     service->frozen = FALSE;
     service->txt_entries = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                                 g_free, g_free);
+                                                 g_free, txt_value_free);
 
-    /* Copy TXT records */
+    /* Copy TXT records (binary-safe: values may contain any bytes). */
     for (GaStringList *t = txt; t != NULL; t = t->next) {
-        /* Parse "key=value" format */
         const gchar *s = (const gchar *)t->text;
-        const gchar *eq = strchr(s, '=');
+        const gchar *eq = memchr(s, '=', t->size);
         if (eq) {
             gchar *key = g_strndup(s, eq - s);
-            gchar *value = g_strdup(eq + 1);
+            GBytes *value = g_bytes_new(eq + 1, t->size - (eq - s) - 1);
             g_hash_table_insert(service->txt_entries, key, value);
         } else {
-            g_hash_table_insert(service->txt_entries, g_strdup(s), NULL);
+            g_hash_table_insert(service->txt_entries, g_strndup(s, t->size), NULL);
         }
     }
 
@@ -324,19 +328,43 @@ GaEntryGroupService *ga_entry_group_add_service_full_strlist(GaEntryGroup *group
     return (GaEntryGroupService *)service;
 }
 
+/* Parse a NULL-terminated va_list of "key=value" (or bare "key") TXT strings
+ * into the service's txt hash. Mirrors avahi_entry_group_add_service()'s
+ * variadic TXT argument list. */
+static void add_txt_varargs(GaEntryGroupServicePrivate *service, va_list ap) {
+    const char *s;
+    while ((s = va_arg(ap, const char *)) != NULL) {
+        const char *eq = strchr(s, '=');
+        if (eq) {
+            g_hash_table_insert(service->txt_entries,
+                                g_strndup(s, eq - s),
+                                g_bytes_new(eq + 1, strlen(eq + 1)));
+        } else {
+            g_hash_table_insert(service->txt_entries, g_strdup(s), NULL);
+        }
+    }
+}
+
 GaEntryGroupService *ga_entry_group_add_service(GaEntryGroup *group,
                                                 const gchar *name,
                                                 const gchar *type,
                                                 guint16 port,
                                                 GError **error, ...) {
-    /* For simplicity, not parsing varargs here */
-    return ga_entry_group_add_service_full_strlist(group,
-                                                   GA_IF_UNSPEC,
-                                                   GA_PROTOCOL_UNSPEC,
-                                                   0,
-                                                   name, type,
-                                                   NULL, NULL,
-                                                   port, error, NULL);
+    GaEntryGroupService *service =
+        ga_entry_group_add_service_full_strlist(group,
+                                                GA_IF_UNSPEC,
+                                                GA_PROTOCOL_UNSPEC,
+                                                0,
+                                                name, type,
+                                                NULL, NULL,
+                                                port, error, NULL);
+    if (service) {
+        va_list ap;
+        va_start(ap, error);
+        add_txt_varargs((GaEntryGroupServicePrivate *)service, ap);
+        va_end(ap);
+    }
+    return service;
 }
 
 GaEntryGroupService *ga_entry_group_add_service_full(GaEntryGroup *group,
@@ -349,12 +377,20 @@ GaEntryGroupService *ga_entry_group_add_service_full(GaEntryGroup *group,
                                                      const gchar *host,
                                                      guint16 port,
                                                      GError **error, ...) {
-    return ga_entry_group_add_service_full_strlist(group,
-                                                   interface, protocol,
-                                                   flags,
-                                                   name, type,
-                                                   domain, host,
-                                                   port, error, NULL);
+    GaEntryGroupService *service =
+        ga_entry_group_add_service_full_strlist(group,
+                                                interface, protocol,
+                                                flags,
+                                                name, type,
+                                                domain, host,
+                                                port, error, NULL);
+    if (service) {
+        va_list ap;
+        va_start(ap, error);
+        add_txt_varargs((GaEntryGroupServicePrivate *)service, ap);
+        va_end(ap);
+    }
+    return service;
 }
 
 gboolean ga_entry_group_add_record(GaEntryGroup *group,
@@ -384,7 +420,7 @@ gboolean ga_entry_group_add_record_full(G_GNUC_UNUSED GaEntryGroup *group,
                                         GError **error) {
     if (error) {
         *error = g_error_new(GA_ERROR, GA_ERROR_NOT_SUPPORTED,
-                             "Record publishing not supported by systemd-resolved varlink API");
+                             "Raw record publishing is not supported by systemd-resolved");
     }
     return FALSE;
 }
@@ -401,7 +437,7 @@ gboolean ga_entry_group_service_set(GaEntryGroupService *service,
     GaEntryGroupServicePrivate *priv = (GaEntryGroupServicePrivate *)service;
 
     g_hash_table_insert(priv->txt_entries, g_strdup(key),
-                        value ? g_strdup(value) : NULL);
+                        value ? g_bytes_new(value, strlen(value)) : NULL);
 
     return TRUE;
 }
@@ -413,8 +449,9 @@ gboolean ga_entry_group_service_set_arbitrary(GaEntryGroupService *service,
                                               G_GNUC_UNUSED GError **error) {
     GaEntryGroupServicePrivate *priv = (GaEntryGroupServicePrivate *)service;
 
-    gchar *value_copy = g_strndup((const gchar *)value, size);
-    g_hash_table_insert(priv->txt_entries, g_strdup(key), value_copy);
+    /* Store the raw bytes verbatim (binary-safe, no NUL truncation). */
+    g_hash_table_insert(priv->txt_entries, g_strdup(key),
+                        g_bytes_new(value, size));
 
     return TRUE;
 }
@@ -436,132 +473,174 @@ gboolean ga_entry_group_service_thaw(GaEntryGroupService *service,
 
     priv->frozen = FALSE;
 
-    /* If the group is already established, update the .dnssd file */
-    if (group_priv->state == GA_ENTRY_GROUP_STATE_ESTABLISHED && priv->dnssd_filename) {
-        gchar *filepath = g_build_filename(DNSSD_RUNTIME_DIR, priv->dnssd_filename, NULL);
-        gchar *content = generate_dnssd_content(priv);
-
-        GError *write_error = NULL;
-        if (!g_file_set_contents(filepath, content, -1, &write_error)) {
-            g_warning("Failed to update %s: %s", filepath, write_error->message);
-            if (error) {
-                *error = g_error_new(GA_ERROR, GA_ERROR_FAILURE,
-                                     "Failed to update .dnssd file: %s",
-                                     write_error->message);
-            }
-            g_error_free(write_error);
-            g_free(filepath);
-            g_free(content);
+    /* If the group is already established, re-register this service with its
+     * updated TXT data. RegisterService has no in-place update, so we drop and
+     * re-add it (reusing the same id). */
+    if (group_priv->state == GA_ENTRY_GROUP_STATE_ESTABLISHED &&
+        priv->registered_path) {
+        unregister_one_service(group_priv, priv);
+        if (!register_one_service(group_priv, priv, error))
             return FALSE;
-        }
-
-        g_free(filepath);
-        g_free(content);
-
-        /* Signal reload */
-        signal_resolved_reload();
     }
 
     return TRUE;
 }
 
-/* Generate a sanitized filename for a .dnssd file */
-static gchar *generate_dnssd_filename(const gchar *name, const gchar *type) {
-    GString *filename = g_string_new(NULL);
+/* Generate a unique, filename-valid DNS-SD service id for RegisterService.
+ * resolved requires the id to satisfy filename_part_is_valid() and to be unique
+ * across the whole daemon (its service-id namespace is process-global), so we
+ * prefix pid + a process-wide atomic counter. The name is only a readable hint
+ * and is length-capped so the id stays a valid filename part. */
+static gchar *make_service_id(const gchar *name) {
+    static gint counter = 0;
+    GString *sanitized = g_string_new(NULL);
 
-    /* Use name and type to create a unique filename */
-    for (const gchar *p = name; *p; p++) {
-        if (g_ascii_isalnum(*p) || *p == '-' || *p == '_') {
-            g_string_append_c(filename, *p);
-        } else if (*p == ' ') {
-            g_string_append_c(filename, '_');
-        }
-    }
-    g_string_append_c(filename, '-');
-
-    /* Process type (e.g., _http._tcp) */
-    for (const gchar *p = type; *p; p++) {
-        if (g_ascii_isalnum(*p) || *p == '-') {
-            g_string_append_c(filename, *p);
-        } else if (*p == '_' || *p == '.') {
-            g_string_append_c(filename, '-');
+    if (name) {
+        for (const gchar *p = name; *p && sanitized->len < 64; p++) {
+            if (g_ascii_isalnum(*p) || *p == '-' || *p == '_')
+                g_string_append_c(sanitized, *p);
         }
     }
 
-    g_string_append(filename, ".dnssd");
-
-    return g_string_free(filename, FALSE);
+    gchar *id = g_strdup_printf("ravc_%d_%d_%s",
+                                (int)getpid(),
+                                g_atomic_int_add(&counter, 1),
+                                sanitized->str);
+    g_string_free(sanitized, TRUE);
+    return id;
 }
 
-/* Generate .dnssd file content for a service */
-static gchar *generate_dnssd_content(GaEntryGroupServicePrivate *service) {
-    GString *content = g_string_new("[Service]\n");
+/* Escape '%' as '%%' so systemd's specifier expansion (applied to the DNS-SD
+ * instance name) treats the Avahi name as a literal. */
+static gchar *escape_name_specifiers(const gchar *name) {
+    GString *out = g_string_new(NULL);
+    if (name) {
+        for (const gchar *p = name; *p; p++) {
+            if (*p == '%')
+                g_string_append(out, "%%");
+            else
+                g_string_append_c(out, *p);
+        }
+    }
+    return g_string_free(out, FALSE);
+}
 
-    /* Name= */
-    g_string_append_printf(content, "Name=%s\n", service->public.name);
+/* Build the txt_datas argument (aa{say}) for RegisterService: a single TXT
+ * resource record holding every key/value pair (this matches Avahi, which
+ * publishes one TXT RR with multiple strings). An empty entry set yields an
+ * empty array and resolved supplies an empty TXT record. */
+static GVariant *build_txt_datas(GaEntryGroupServicePrivate *service) {
+    GVariantBuilder outer;
+    g_variant_builder_init(&outer, G_VARIANT_TYPE("aa{say}"));
 
-    /* Type= (systemd expects just the type like "_http._tcp") */
-    g_string_append_printf(content, "Type=%s\n", service->public.type);
-
-    /* Port= */
-    g_string_append_printf(content, "Port=%u\n", service->public.port);
-
-    /* TxtText= for each TXT record */
     if (service->txt_entries && g_hash_table_size(service->txt_entries) > 0) {
+        GVariantBuilder record;
         GHashTableIter iter;
         gpointer key, value;
 
+        g_variant_builder_init(&record, G_VARIANT_TYPE("a{say}"));
+
         g_hash_table_iter_init(&iter, service->txt_entries);
         while (g_hash_table_iter_next(&iter, &key, &value)) {
-            if (value) {
-                g_string_append_printf(content, "TxtText=%s=%s\n",
-                                       (const gchar *)key,
-                                       (const gchar *)value);
-            } else {
-                g_string_append_printf(content, "TxtText=%s\n",
-                                       (const gchar *)key);
-            }
+            gsize sz = 0;
+            const guint8 *data = NULL;
+            if (value)
+                data = g_bytes_get_data((GBytes *)value, &sz);
+
+            GVariant *ay = g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE,
+                                                     data, sz, 1);
+            g_variant_builder_add(&record, "{s@ay}", (const gchar *)key, ay);
         }
+
+        g_variant_builder_add_value(&outer, g_variant_builder_end(&record));
     }
 
-    return g_string_free(content, FALSE);
+    return g_variant_builder_end(&outer);
 }
 
-/* Ensure the runtime directory exists */
-static gboolean ensure_dnssd_dir(GError **error) {
-    if (g_mkdir_with_parents(DNSSD_RUNTIME_DIR, 0755) != 0) {
+static gboolean register_one_service(GaEntryGroupPrivate *priv,
+                                     GaEntryGroupServicePrivate *service,
+                                     GError **error) {
+    if (service->registered_path)
+        return TRUE;   /* already registered */
+
+    if (!priv->bus && !ensure_bus(priv, error))
+        return FALSE;
+
+    if (!service->dnssd_id)
+        service->dnssd_id = make_service_id(service->public.name);
+
+    gchar *name_template = escape_name_specifiers(service->public.name);
+    GVariant *txt = build_txt_datas(service);
+
+    GVariant *params = g_variant_new("(sssqqq@aa{say})",
+                                     service->dnssd_id,
+                                     name_template,
+                                     service->public.type ? service->public.type : "",
+                                     (guint16)service->public.port,
+                                     (guint16)0,   /* SRV priority */
+                                     (guint16)0,   /* SRV weight */
+                                     txt);
+    g_free(name_template);
+
+    GError *err = NULL;
+    GVariant *reply = g_dbus_connection_call_sync(priv->bus,
+                                                  RESOLVE1_BUS_NAME,
+                                                  RESOLVE1_MANAGER_PATH,
+                                                  RESOLVE1_MANAGER_IFACE,
+                                                  "RegisterService",
+                                                  params,
+                                                  G_VARIANT_TYPE("(o)"),
+                                                  G_DBUS_CALL_FLAGS_NONE,
+                                                  -1, NULL, &err);
+    if (!reply) {
         if (error) {
-            *error = g_error_new(GA_ERROR, GA_ERROR_FAILURE,
-                                 "Failed to create %s: %s",
-                                 DNSSD_RUNTIME_DIR, g_strerror(errno));
+            gchar *remote = g_dbus_error_get_remote_error(err);
+            GaErrorCode code = GA_ERROR_FAILURE;
+            if (remote && strstr(remote, "DnssdServiceExists")) {
+                /* org.freedesktop.resolve1.DnssdServiceExists */
+                code = GA_ERROR_COLLISION;
+            } else if (remote && (strstr(remote, "AccessDenied") ||
+                                  strstr(remote, "InteractiveAuthorizationRequired"))) {
+                /* polkit denied register-service (default auth_admin); see README
+                 * "Polkit policy". org.freedesktop.DBus.Error.AccessDenied or
+                 * ...InteractiveAuthorizationRequired. */
+                code = GA_ERROR_ACCESS_DENIED;
+            } else if (remote && strstr(remote, "NotSupported")) {
+                /* MulticastDNS disabled in systemd-resolved */
+                code = GA_ERROR_NOT_SUPPORTED;
+            }
+            *error = g_error_new(GA_ERROR, code,
+                                 "RegisterService failed: %s", err->message);
+            g_free(remote);
         }
+        g_error_free(err);
         return FALSE;
     }
+
+    gchar *path = NULL;
+    g_variant_get(reply, "(o)", &path);
+    service->registered_path = path;   /* transfer ownership */
+    g_variant_unref(reply);
     return TRUE;
 }
 
-/* Signal systemd-resolved to reload DNS-SD configuration */
-static void signal_resolved_reload(void) {
-    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
-    if (bus) {
-        GError *err = NULL;
-        g_dbus_connection_call_sync(bus,
-                                     "org.freedesktop.resolve1",
-                                     "/org/freedesktop/resolve1",
-                                     "org.freedesktop.resolve1.Manager",
-                                     "ReloadDNSSD",
-                                     NULL,
-                                     NULL,
-                                     G_DBUS_CALL_FLAGS_NONE,
-                                     -1,
-                                     NULL,
-                                     &err);
-        if (err) {
-            g_debug("ReloadDNSSD call failed (may not be supported): %s", err->message);
-            g_error_free(err);
-        }
-        g_object_unref(bus);
-    }
+static void unregister_one_service(GaEntryGroupPrivate *priv,
+                                   GaEntryGroupServicePrivate *service) {
+    if (!service->registered_path || !priv->bus)
+        return;
+
+    g_dbus_connection_call_sync(priv->bus,
+                                RESOLVE1_BUS_NAME,
+                                RESOLVE1_MANAGER_PATH,
+                                RESOLVE1_MANAGER_IFACE,
+                                "UnregisterService",
+                                g_variant_new("(o)", service->registered_path),
+                                NULL,
+                                G_DBUS_CALL_FLAGS_NONE,
+                                -1, NULL, NULL);
+
+    g_clear_pointer(&service->registered_path, g_free);
 }
 
 gboolean ga_entry_group_commit(GaEntryGroup *group, GError **error) {
@@ -569,68 +648,51 @@ gboolean ga_entry_group_commit(GaEntryGroup *group, GError **error) {
     GHashTableIter iter;
     gpointer key, value;
     gboolean success = TRUE;
+    GaEntryGroupState fail_state = GA_ENTRY_GROUP_STATE_FAILURE;
 
     /* Transition to registering state */
     priv->state = GA_ENTRY_GROUP_STATE_REGISTERING;
     g_signal_emit(group, signals[STATE_CHANGED],
                   detail_for_state(priv->state), priv->state);
 
-    /* Ensure the directory exists */
-    if (!ensure_dnssd_dir(error)) {
+    if (!ensure_bus(priv, error)) {
         priv->state = GA_ENTRY_GROUP_STATE_FAILURE;
         g_signal_emit(group, signals[STATE_CHANGED],
                       detail_for_state(priv->state), priv->state);
         return FALSE;
     }
 
-    /* Write .dnssd files for each service */
+    /* Register each service via systemd-resolved's D-Bus API. */
     g_hash_table_iter_init(&iter, priv->services);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
         GaEntryGroupServicePrivate *service = (GaEntryGroupServicePrivate *)value;
+        GError *reg_error = NULL;
 
-        /* Generate filename and content */
-        gchar *filename = generate_dnssd_filename(service->public.name, service->public.type);
-        gchar *filepath = g_build_filename(DNSSD_RUNTIME_DIR, filename, NULL);
-        gchar *content = generate_dnssd_content(service);
-
-        /* Write the file */
-        GError *write_error = NULL;
-        if (!g_file_set_contents(filepath, content, -1, &write_error)) {
-            g_warning("Failed to write %s: %s", filepath, write_error->message);
-            if (error && !*error) {
-                *error = g_error_new(GA_ERROR, GA_ERROR_FAILURE,
-                                     "Failed to write .dnssd file: %s",
-                                     write_error->message);
-            }
-            g_error_free(write_error);
+        if (!register_one_service(priv, service, &reg_error)) {
+            if (reg_error && reg_error->domain == GA_ERROR &&
+                reg_error->code == GA_ERROR_COLLISION)
+                fail_state = GA_ENTRY_GROUP_STATE_COLLISION;
+            g_warning("Failed to register DNS-SD service: %s",
+                      reg_error ? reg_error->message : "unknown error");
+            if (error && !*error && reg_error)
+                *error = g_error_copy(reg_error);
+            g_clear_error(&reg_error);
             success = FALSE;
-        } else {
-            /* Track the file for cleanup */
-            g_ptr_array_add(priv->created_files, g_strdup(filepath));
-            service->dnssd_filename = g_strdup(filename);
-            g_debug("Created DNS-SD service file: %s", filepath);
-        }
-
-        g_free(filename);
-        g_free(filepath);
-        g_free(content);
-
-        if (!success)
             break;
+        }
     }
 
     if (success) {
-        /* Signal systemd-resolved to reload */
-        signal_resolved_reload();
-
         priv->state = GA_ENTRY_GROUP_STATE_ESTABLISHED;
         g_signal_emit(group, signals[STATE_CHANGED],
                       detail_for_state(priv->state), priv->state);
     } else {
-        /* Clean up any files we created on failure */
-        cleanup_dnssd_files(priv);
+        /* Roll back anything we registered in this commit. */
+        g_hash_table_iter_init(&iter, priv->services);
+        while (g_hash_table_iter_next(&iter, &key, &value))
+            unregister_one_service(priv, (GaEntryGroupServicePrivate *)value);
 
-        priv->state = GA_ENTRY_GROUP_STATE_FAILURE;
+        priv->state = fail_state;
         g_signal_emit(group, signals[STATE_CHANGED],
                       detail_for_state(priv->state), priv->state);
     }
@@ -640,9 +702,13 @@ gboolean ga_entry_group_commit(GaEntryGroup *group, GError **error) {
 
 gboolean ga_entry_group_reset(GaEntryGroup *group, G_GNUC_UNUSED GError **error) {
     GaEntryGroupPrivate *priv = GA_ENTRY_GROUP_GET_PRIVATE(group);
+    GHashTableIter iter;
+    gpointer key, value;
 
-    /* Clean up .dnssd files */
-    cleanup_dnssd_files(priv);
+    /* Unregister everything, then drop the local service records. */
+    g_hash_table_iter_init(&iter, priv->services);
+    while (g_hash_table_iter_next(&iter, &key, &value))
+        unregister_one_service(priv, (GaEntryGroupServicePrivate *)value);
 
     g_hash_table_remove_all(priv->services);
 
@@ -778,15 +844,22 @@ gint ga_string_list_get_pair(GaStringList *list, gchar **key, gchar **value, gsi
 
     if (eq) {
         key_len = eq - (gchar *)list->text;
+        gsize val_len = list->size - key_len - 1;
 
         if (key)
             *key = g_strndup((const gchar *)list->text, key_len);
 
-        if (value)
-            *value = g_strdup(eq + 1);
+        if (value) {
+            /* Copy exactly val_len bytes (which may contain embedded NULs) and
+             * NUL-terminate, so a caller reading *size bytes never over-reads. */
+            gchar *v = g_malloc(val_len + 1);
+            memcpy(v, eq + 1, val_len);
+            v[val_len] = '\0';
+            *value = v;
+        }
 
         if (size)
-            *size = list->size - key_len - 1;
+            *size = val_len;
     } else {
         /* No '=' found, entire entry is the key with empty value */
         if (key)
@@ -804,8 +877,8 @@ gint ga_string_list_get_pair(GaStringList *list, gchar **key, gchar **value, gsi
 
 /*
  * Avahi-compatible function exports.
- * These are real function symbols (not just macros) for binary compatibility
- * with applications compiled against Avahi headers.
+ * These are real function symbols (not just macros) so that applications
+ * recompiled against the Avahi headers resolve them at link time.
  */
 
 GaStringList *avahi_string_list_new(const gchar *txt, ...) {
@@ -867,8 +940,8 @@ gsize avahi_string_list_get_size(GaStringList *l) {
 
 /*
  * Avahi memory allocation function exports.
- * Real function symbols for binary compatibility with applications
- * compiled against Avahi headers.
+ * Real function symbols so applications recompiled against the Avahi headers
+ * resolve them at link time.
  */
 
 void *avahi_malloc(size_t size) {
@@ -902,5 +975,3 @@ void *avahi_memdup(const void *p, size_t size) {
 GaStringList *avahi_string_list_new_from_array(const gchar **array, gint length) {
     return ga_string_list_new_from_array(array, length);
 }
-
-

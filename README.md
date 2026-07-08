@@ -6,7 +6,7 @@ A drop-in replacement library for `avahi-gobject` that uses `systemd-resolved` i
 
 This library provides the same GObject-based API as `avahi-gobject` but communicates with `systemd-resolved` via its Varlink interface instead of requiring the Avahi daemon.
 
-> **⚠️ Important:** This library requires [systemd#40133](https://github.com/systemd/systemd/pull/40133), which is not yet merged. You will need a patched version of systemd until this PR is included in a release.
+> **Requires systemd v260 or newer.** The Varlink `BrowseServices` "browse all interfaces" support this library depends on ([systemd#40133](https://github.com/systemd/systemd/pull/40133)) was merged on 2026-02-24 (commit `d70a73c`) and first shipped in **systemd v260**. systemd ≤ v259 does not implement it and is not supported.
 
 ## Features
 
@@ -16,34 +16,56 @@ This library provides the same GObject-based API as `avahi-gobject` but communic
 - **Service Resolution** (`GaServiceResolver`): Resolve service names to IP addresses and ports
 - **Record Browsing** (`GaRecordBrowser`): Query DNS records (one-shot queries)
 - **Client Management** (`GaClient`): Connection management to systemd-resolved
-- **Service Publishing** (`GaEntryGroup`): Publish services via `.dnssd` files (see below)
+- **Service Publishing** (`GaEntryGroup`): Register services live via systemd-resolved's D-Bus API (see below)
 
-### Service Publishing via .dnssd Files
+### Service Publishing via systemd-resolved's D-Bus API
 
-Service publishing is implemented by writing `.dnssd` configuration files to `/run/systemd/dnssd/` as documented in [systemd.dnssd(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.dnssd.html). After files are created, systemd-resolved is signaled to reload its configuration via D-Bus.
+Service publishing uses systemd-resolved's DNS-SD registration methods,
+`org.freedesktop.resolve1.Manager.RegisterService` / `UnregisterService`.
+Registrations are live — there are no files to write and no reload step — and
+systemd-resolved tracks each registration to the D-Bus connection that created
+it. The `GaEntryGroup` therefore keeps a system-bus connection open for the
+lifetime of the published services and explicitly unregisters them on
+`ga_entry_group_reset()` and on dispose.
 
 **Requirements for publishing:**
-- Write access to `/run/systemd/dnssd/` (may require appropriate permissions)
-- systemd-resolved must be configured with `MulticastDNS=yes` or `MulticastDNS=resolve`
-- The D-Bus `ReloadDNSSD` method must be accessible
+- systemd-resolved must have MulticastDNS enabled (`MulticastDNS=yes`)
+- Authorization for the polkit actions `org.freedesktop.resolve1.register-service`
+  and `…unregister-service`. These default to `auth_admin`, so an unprivileged
+  process is denied (or interactively prompted) unless a polkit rule grants them
+  — see **Polkit policy** below. Root / the `systemd-resolve` user need no rule.
 
 **Supported operations:**
-- Publishing services with SRV and TXT records
-- Dynamic TXT record updates via `ga_entry_group_service_set()` + `ga_entry_group_service_thaw()`
+- Publishing services with SRV and TXT records (TXT values are binary-safe: one
+  TXT record carrying all key/value pairs, no whitespace/`%`/NUL corruption)
+- Dynamic TXT record updates via `ga_entry_group_service_set()` +
+  `ga_entry_group_service_thaw()` (re-registers the service with the new data)
 - Multiple services per entry group
 
 **Limitation:**
-- Raw record publishing (`ga_entry_group_add_record()`) is not supported - systemd-resolved's .dnssd file format only supports service (SRV/TXT) records, not arbitrary DNS record types (A, AAAA, PTR, etc.)
+- Raw record publishing (`ga_entry_group_add_record()`) is not supported —
+  systemd-resolved only registers DNS-SD *services* (SRV + TXT), not arbitrary
+  DNS record types (A, AAAA, PTR, etc.). The call returns `AVAHI_ERR_NOT_SUPPORTED`.
+
+#### Polkit policy
+
+Because `RegisterService` / `UnregisterService` are polkit-gated (`auth_admin`
+by default; see [systemd#34248](https://github.com/systemd/systemd/issues/34248)),
+unprivileged publishing needs a rule granting those actions. This repository
+ships an example at
+[`polkit/10-resolve-avahi-compat.rules`](polkit/10-resolve-avahi-compat.rules)
+that grants them to active local sessions. Install it with
+`meson setup builddir -Dinstall_polkit_rules=true` (review it first — it relaxes
+a security default), or copy it to `/usr/share/polkit-1/rules.d/`.
 
 ### Not Supported
 
-- **Raw Record Publishing**: Adding arbitrary DNS records via `ga_entry_group_add_record()` is not supported by systemd-resolved's configuration file format. This is a fundamental limitation of how systemd-resolved handles mDNS publishing.
+- **Raw Record Publishing**: Adding arbitrary DNS records via `ga_entry_group_add_record()` is not supported — systemd-resolved's DNS-SD registration only covers service (SRV/TXT) records, not arbitrary record types. This is a fundamental limitation of how systemd-resolved handles mDNS publishing.
 
 ## Requirements
 
 - GLib 2.56+
-- systemd 259+ (for Varlink API with `BrowseServices` ifindex=0 support)
-  - **Note:** Requires [systemd#40133](https://github.com/systemd/systemd/pull/40133)
+- **systemd 260+** — for the Varlink `BrowseServices` "all interfaces" support ([systemd#40133](https://github.com/systemd/systemd/pull/40133), merged and released in v260). Note that `BrowseServices` requires `ifindex=0` (not `-1`) to browse all mDNS interfaces.
 - `libsystemd` development headers
 
 ## Building
@@ -361,6 +383,26 @@ Or configure in `/etc/systemd/resolved.conf`:
 MulticastDNS=yes
 ```
 
+## Known systemd-resolved limitations
+
+This library is a thin adapter over systemd-resolved's mDNS/DNS-SD engine, so it
+inherits that engine's behavior. A few known upstream issues (as of systemd
+v261) affect browse/publish fidelity relative to Avahi:
+
+- **Spurious remove/add churn when browsing all interfaces.** With `ifindex=0`
+  (all interfaces), `BrowseServices` has been observed to emit an `added` event
+  immediately followed by a `removed` event (and back) for a service that is
+  still present, with no goodbye packet involved. Handlers of `new-service` /
+  `removed-service` should tolerate this churn. Reported by evverx in
+  [OpenPrinting/libcups#81](https://github.com/OpenPrinting/libcups/issues/81#issuecomment-4059995040).
+- **No goodbye packets on shutdown**, and the browse API does not synthesize
+  `removed` events when records expire — so a service can linger in browse
+  results after it has actually gone away.
+- Extra query traffic when more than one client browses the same type.
+
+These are systemd-resolved behaviors, not defects in this library; they are
+noted here so they are not misattributed to Avahi.
+
 ## License
 
 LGPL-2.1-or-later (same as avahi-gobject)
@@ -373,6 +415,22 @@ For applications currently using `avahi-gobject`:
 2. **No code changes needed**: The Avahi-compatible headers allow existing code to compile unchanged
 
 For applications using the low-level `avahi-client` API, note that this library provides type aliases but implements the GObject-based API internally. The `avahi-client/*.h` headers are provided for source compatibility with applications that include them.
+
+## Levels of Avahi compatibility
+
+There are three distinct levels at which an application can depend on Avahi, and they require increasingly invasive compatibility work:
+
+| Level | What the app depends on | This library | Upstream tracking |
+|-------|-------------------------|--------------|-------------------|
+| **1. Source (recompile)** | `#include <avahi-gobject/…>` / `avahi_*` symbols, then rebuild against this library | **Targeted today** — GObject API + `avahi_*` symbols + wrapper headers | — |
+| **2. Binary (`.so` drop-in)** | Links `libavahi-client.so.3` / `libavahi-common.so.3` / `libavahi-glib.so.1` at runtime, no recompile | **Not provided** — this builds `libresolve-avahi-compat.so.0` with a different SONAME and an incomplete symbol set | [#21669](https://github.com/systemd/systemd/issues/21669) |
+| **3. D-Bus (`org.freedesktop.Avahi`)** | Talks to the Avahi daemon over D-Bus via `libavahi-client` (e.g. Nautilus, GTK, CUPS, gvfs) | **Not provided** — would require a daemon that serves the Avahi bus name and proxies to systemd-resolved | [#33298](https://github.com/systemd/systemd/issues/33298) |
+
+### The D-Bus API compatibility goal
+
+The end goal is **Level 3**: unmodified applications that use `libavahi-client` reach the Avahi daemon over D-Bus (bus name `org.freedesktop.Avahi`, interfaces `org.freedesktop.Avahi.Server` / `…ServiceBrowser` / `…ServiceResolver` / `…EntryGroup`). To make those applications work against systemd-resolved with **no recompile**, something must own `org.freedesktop.Avahi` on the system bus and translate its method calls and signals to the systemd-resolved Varlink API (`io.systemd.Resolve`) and `.dnssd`/`RegisterService` publishing. This is exactly what [systemd#33298 "Option to mirror Avahi D-Bus API"](https://github.com/systemd/systemd/issues/33298) requests, and it is the broader ask behind [systemd#21669 "Avahi compatibility libraries"](https://github.com/systemd/systemd/issues/21669).
+
+This library currently implements the **GObject building blocks** (browse / resolve / publish over Varlink) but does **not** yet expose them on the D-Bus `org.freedesktop.Avahi` interface. A future component could build a small D-Bus service on top of these building blocks to reach Level 3.
 
 ## See Also
 

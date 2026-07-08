@@ -30,6 +30,7 @@ struct _GaClientPrivate {
     GaClientFlags flags;
     GaClientState state;
     GMainContext *context;
+    gchar *fqdn;   /* Cached FQDN, owned per-instance (see ga_client_get_host_name_fqdn) */
     gboolean dispose_has_run;
 };
 
@@ -79,6 +80,7 @@ static void ga_client_init(GaClient *self) {
     priv->state = GA_CLIENT_STATE_NOT_STARTED;
     priv->flags = GA_CLIENT_FLAG_NO_FLAGS;
     priv->context = NULL;
+    priv->fqdn = NULL;
     priv->dispose_has_run = FALSE;
 }
 
@@ -203,6 +205,12 @@ void ga_client_dispose(GObject *object) {
 }
 
 void ga_client_finalize(GObject *object) {
+    GaClient *self = GA_CLIENT(object);
+    GaClientPrivate *priv = GA_CLIENT_GET_PRIVATE(self);
+
+    g_free(priv->fqdn);
+    priv->fqdn = NULL;
+
     G_OBJECT_CLASS(ga_client_parent_class)->finalize(object);
 }
 
@@ -228,10 +236,26 @@ gboolean ga_client_start_in_context(GaClient *client, GMainContext *context, GEr
 
     r = sd_varlink_connect_address(&vl, RESOLVED_VARLINK_ADDRESS);
     if (r < 0) {
+        /*
+         * With AVAHI_CLIENT_NO_FAIL (GA_CLIENT_FLAG_NO_FAIL) the caller asked us
+         * NOT to fail when the daemon is unavailable: enter the CONNECTING state
+         * and report success, mirroring Avahi (which would connect once the
+         * daemon appears). We do not currently auto-reconnect, but we honor the
+         * contract of not hard-failing.
+         */
+        if (priv->flags & GA_CLIENT_FLAG_NO_FAIL) {
+            if (context)
+                priv->context = g_main_context_ref(context);
+            priv->state = GA_CLIENT_STATE_CONNECTING;
+            g_signal_emit(client, signals[STATE_CHANGED],
+                          detail_for_state(priv->state), priv->state);
+            return TRUE;
+        }
+
         priv->state = GA_CLIENT_STATE_FAILURE;
         g_signal_emit(client, signals[STATE_CHANGED],
                       detail_for_state(priv->state), priv->state);
-        
+
         if (error != NULL) {
             *error = g_error_new(GA_ERROR, GA_ERROR_NO_DAEMON,
                                  "Failed to connect to systemd-resolved: %s",
@@ -274,12 +298,18 @@ const gchar *ga_client_get_host_name_fqdn(GaClient *client) {
     g_return_val_if_fail(IS_GA_CLIENT(client), NULL);
 
     /*
-     * Return the fully-qualified domain name.
-     * For systemd-resolved, we append .local to the hostname.
+     * Return the fully-qualified domain name. For systemd-resolved / mDNS the
+     * host is reachable as "<hostname>.local". The result is cached in the
+     * client's private data (owned per-instance and freed in finalize), like
+     * Avahi returns a daemon-owned string valid for the client's lifetime.
+     * NOTE: not safe to call concurrently on the same GaClient from multiple
+     * threads (matching Avahi's per-object threading contract).
      */
-    static gchar fqdn[256];
-    g_snprintf(fqdn, sizeof(fqdn), "%s.local", g_get_host_name());
-    return fqdn;
+    GaClientPrivate *priv = GA_CLIENT_GET_PRIVATE(client);
+
+    g_free(priv->fqdn);
+    priv->fqdn = g_strdup_printf("%s.local", g_get_host_name());
+    return priv->fqdn;
 }
 
 const gchar *ga_client_get_domain_name(GaClient *client) {
@@ -311,8 +341,9 @@ gint ga_client_get_errno(GaClient *client) {
 
 /*
  * Avahi client API function exports.
- * Real function symbols for binary compatibility with applications
- * compiled against Avahi headers.
+ * Real exported symbols so that applications recompiled against the Avahi
+ * headers resolve them at link time (source-level compatibility; this is not a
+ * binary drop-in for libavahi-client.so — see the README).
  */
 
 const char *avahi_client_get_version_string(G_GNUC_UNUSED GaClient *client) {

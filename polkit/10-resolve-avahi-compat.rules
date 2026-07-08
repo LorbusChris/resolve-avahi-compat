@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+//
+// polkit rules for resolve-avahi-compat service publishing.
+//
+// systemd-resolved's DNS-SD service registration D-Bus methods
+//   org.freedesktop.resolve1.Manager.RegisterService
+//   org.freedesktop.resolve1.Manager.UnregisterService
+// are gated by the polkit actions
+//   org.freedesktop.resolve1.register-service
+//   org.freedesktop.resolve1.unregister-service
+// which default to auth_admin (see systemd's org.freedesktop.resolve1.policy).
+// That means an unprivileged process cannot publish an mDNS/DNS-SD service
+// without an interactive admin authentication, and a headless service (no
+// active session / no authentication agent) is denied outright.
+//
+// This rule grants those two actions to active, local login sessions without a
+// prompt, which is what desktop applications (the typical Avahi consumers such
+// as file/printer sharing UIs) need. REVIEW AND TIGHTEN THIS FOR YOUR SYSTEM:
+// e.g. restrict to a specific group with subject.isInGroup("mdns-publishers"),
+// or to a specific unix user for a headless daemon.
+//
+// Install to /usr/share/polkit-1/rules.d/ (requires polkit >= 0.106).
+// See also: https://github.com/systemd/systemd/issues/34248
+
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.resolve1.register-service" ||
+         action.id == "org.freedesktop.resolve1.unregister-service") &&
+        subject.active && subject.local) {
+        return polkit.Result.YES;
+    }
+});

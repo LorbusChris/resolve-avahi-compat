@@ -13,7 +13,8 @@
 
 /*
  * Avahi memory allocation function declarations.
- * These are real exported symbols for binary compatibility.
+ * These are real exported symbols so recompiled applications link against them
+ * (source-level compatibility, not a binary drop-in).
  */
 void *avahi_malloc(size_t size);
 void *avahi_malloc0(size_t size);

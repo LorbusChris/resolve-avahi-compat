@@ -445,6 +445,23 @@ static void resolve_task_thread(GTask *task,
     sd_json_variant *services = sd_json_variant_by_key(reply, "services");
     sd_json_variant *txt = sd_json_variant_by_key(reply, "txt");
 
+    /* Extract the SRV target host name from the first service entry so the
+     * "found" signal can report it (Avahi supplies this as host_name). */
+    if (services && sd_json_variant_is_array(services)) {
+        size_t sn = sd_json_variant_elements(services);
+        for (size_t si = 0; si < sn; si++) {
+            sd_json_variant *e = sd_json_variant_by_index(services, si);
+            if (!e || !sd_json_variant_is_object(e))
+                continue;
+            sd_json_variant *h = sd_json_variant_by_key(e, "hostname");
+            if (h && sd_json_variant_is_string(h)) {
+                g_variant_builder_add(&builder, "{sv}", "host",
+                                      g_variant_new_string(sd_json_variant_string(h)));
+                break;
+            }
+        }
+    }
+
     GaAddress address = {0};
     uint16_t port = 0;
     if (extract_address_from_services(services, &address, &port, data->aprotocol)) {
@@ -489,6 +506,28 @@ out:
         sd_varlink_unref(vl);
 }
 
+/* Reverse systemd's octescape() (see sd_json_variant_new_octescape): decode
+ * "\NNN" 3-digit octal escapes back to raw bytes. Writes to @out (which must
+ * have room for at least strlen(esc) bytes) and returns the decoded length. */
+static gsize txt_unoctescape(const char *esc, guint8 *out) {
+    gsize len = strlen(esc);
+    gsize o = 0;
+    for (gsize i = 0; i < len; ) {
+        if (esc[i] == '\\' && i + 4 <= len &&
+            esc[i + 1] >= '0' && esc[i + 1] <= '7' &&
+            esc[i + 2] >= '0' && esc[i + 2] <= '7' &&
+            esc[i + 3] >= '0' && esc[i + 3] <= '7') {
+            out[o++] = (guint8)(((esc[i + 1] - '0') << 6) |
+                                ((esc[i + 2] - '0') << 3) |
+                                 (esc[i + 3] - '0'));
+            i += 4;
+        } else {
+            out[o++] = (guint8)esc[i++];
+        }
+    }
+    return o;
+}
+
 static void resolve_complete_cb(GObject *source,
                                 GAsyncResult *result,
                                 G_GNUC_UNUSED gpointer user_data) {
@@ -508,6 +547,13 @@ static void resolve_complete_cb(GObject *source,
     GVariant *proto_v = g_variant_lookup_value(response, "proto", G_VARIANT_TYPE_INT32);
     GVariant *addr_v = g_variant_lookup_value(response, "address", G_VARIANT_TYPE_BYTESTRING);
     GVariant *txt_v = g_variant_lookup_value(response, "txt", G_VARIANT_TYPE_STRING_ARRAY);
+    GVariant *host_v = g_variant_lookup_value(response, "host", G_VARIANT_TYPE_STRING);
+
+    if (host_v) {
+        g_free(priv->host);
+        priv->host = g_variant_dup_string(host_v, NULL);
+        g_variant_unref(host_v);
+    }
 
     if (port_v) {
         priv->port = g_variant_get_uint16(port_v);
@@ -538,11 +584,13 @@ static void resolve_complete_cb(GObject *source,
         GaStringList *tail = NULL;
 
         for (gsize i = 0; i < n; i++) {
-            size_t len = strlen(txt_array[i]);
-            GaStringList *node = g_malloc(sizeof(GaStringList) + len);
+            /* Reverse systemd's octal escaping to recover the raw TXT bytes
+             * (decoded length is always <= the escaped length). */
+            size_t esclen = strlen(txt_array[i]);
+            GaStringList *node = g_malloc(sizeof(GaStringList) + esclen);
             node->next = NULL;
-            node->size = len;
-            memcpy(node->text, txt_array[i], len + 1);
+            node->size = txt_unoctescape(txt_array[i], node->text);
+            node->text[node->size] = 0;   /* NUL-terminate for text consumers */
 
             if (tail) {
                 tail->next = node;
@@ -604,15 +652,15 @@ gboolean ga_service_resolver_attach(GaServiceResolver *resolver,
     g_object_ref(client);
     priv->client = client;
 
-    /* Start async resolution.
-     * GA_IF_UNSPEC (-1) is passed directly; systemd-resolved normalizes it to 0
-     * which means "all mDNS interfaces" (Avahi AVAHI_IF_UNSPEC semantics). */
+    /* Start async resolution. Avahi's GA_IF_UNSPEC (-1) means "all interfaces";
+     * systemd-resolved expresses that as ifindex 0, so we normalize below. */
     ResolveTaskData *data = g_new0(ResolveTaskData, 1);
     data->resolver = resolver;
     data->name = g_strdup(priv->name);
     data->type = g_strdup(priv->type);
     data->domain = g_strdup(priv->domain ? priv->domain : "local");
-    data->ifindex = priv->interface;
+    /* systemd-resolved uses ifindex 0 (not -1) to mean "all interfaces". */
+    data->ifindex = priv->interface < 0 ? 0 : priv->interface;
     data->aprotocol = priv->aprotocol;
 
     GTask *task = g_task_new(resolver, NULL, resolve_complete_cb, NULL);

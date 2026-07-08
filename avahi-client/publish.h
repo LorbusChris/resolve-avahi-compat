@@ -25,17 +25,13 @@
 /* Compatibility type alias */
 typedef GaEntryGroup AvahiEntryGroup;
 
-/* Publish flags - for source compatibility */
-typedef enum {
-    AVAHI_PUBLISH_UNIQUE = 1 << 0,
-    AVAHI_PUBLISH_NO_PROBE = 1 << 1,
-    AVAHI_PUBLISH_NO_ANNOUNCE = 1 << 2,
-    AVAHI_PUBLISH_ALLOW_MULTIPLE = 1 << 3,
-    AVAHI_PUBLISH_NO_REVERSE = 1 << 4,
-    AVAHI_PUBLISH_NO_COOKIE = 1 << 5,
-    AVAHI_PUBLISH_UPDATE = 1 << 6,
-    AVAHI_PUBLISH_USE_WIDE_AREA = 1 << 7,
-    AVAHI_PUBLISH_USE_MULTICAST = 1 << 8,
-} AvahiPublishFlags;
+/*
+ * Note: AvahiPublishFlags and the AVAHI_PUBLISH_* constants are already
+ * provided by ../ga-entry-group.h (as a typedef of GaPublishFlags plus
+ * matching macros). They must NOT be redefined here: because AVAHI_PUBLISH_*
+ * are macros expanding to the GA_PUBLISH_* enumerators, an enum definition
+ * spelled with those names would expand to duplicate GA_PUBLISH_* enumerators
+ * and a conflicting AvahiPublishFlags typedef, which fails to compile.
+ */
 
 #endif /* __AVAHI_CLIENT_PUBLISH_H_COMPAT__ */
